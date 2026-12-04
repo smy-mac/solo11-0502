@@ -46,6 +46,8 @@ python3 -B -m unittest
 | `position`, `unknown`, `last_trusted`, `coverage` | 实位或在途记录。未知板的实位为 `null`，车辆查询为 `unknown`，候选覆盖保留阻塞。车库外显示 `outside` |
 | `generation`, `components`, `qualification` | 机器代次、部件代次映射、机器资格版本。部件另有维修 `revision` |
 | `cycles`, `lifetime`, `threshold`, `history` | 部件按 `方向\|等级` 的当期循环、累计循环、限制阈值及复位档案 |
+| `rotating`, `installed`, `spare` | 安装位启用周转备件、位内实装备件序列号、工单领定的备件序列号 |
+| `scope`, `status`, `machine`, `order`, `usage` | 备件考核的 `方向\|等级`、流转状态、实装机构、封签工单、逐回执计次档案 |
 | `plan`, `revision`, `segment`, `cursor`, `active` | 计划 ID、计划修订、从 1 起的段号、已完成普通段数、当前指令 |
 | `instruction`, `receipt`, `evidence`, `seq` | 发令的命令 ID、独立业务回执 ID、依据命令 ID、提交序号 |
 | `fault`, `order`, `trial`, `round`, `location_version` | 故障、检修工单、独立试验、同轮定位证据组、定位版本 |
@@ -68,10 +70,14 @@ python3 -B -m unittest
 | `bay exit` / `witness` | `session,opening`，见证另引用 `exit_id` |
 | `bay incident` | `session,side,state,observation`。复核另给 `verify:true,inner,outer`，`inner` 与 `outer` 为当前可信门位 |
 | `bay release` / `collect` / `close-session` | 均需 `session`。`collect` 另给 `vehicle,board,recipient,receipt`。实交后可关锁外门再结会话。存车实到完成且两门关锁后可结会话 |
-| `machine register` | `machine,model,components,directions,grades`。`components` 为部件名到循环阈值的映射。`grades` 项含 `id,loaded,max_mass` |
+| `machine register` | `machine,model,components,directions,grades,(rotating)`。`components` 为部件名到循环阈值的映射。`grades` 项含 `id,loaded,max_mass`。`rotating` 列出启用周转备件的安装位 |
 | `machine start-test` / `complete-test` | 发起用 `machine,test,direction,grade`，完成用 `test,receipt` |
 | `machine fault` | `machine,fault,direction,grade,generation,components,description` |
-| `machine work-order` / `repair` | 工单用 `order,machine,direction,grade,(fault)`，维修用 `order,component,replacement,report,(reset)` |
+| `machine work-order` / `repair` | 工单用 `order,machine,direction,grade,(fault)`，维修用 `order,component,replacement,report,(reset)`。启用周转件的安装位拒绝此换件入口 |
+| `machine spare-register` | `spare,component,direction,grade,threshold,cycles,source`。按序列号登记周转备件：适用安装位、考核方向与载荷档、检修档循环上限、带来源的期初用量 |
+| `machine spare-claim` / `spare-release` | 签领用 `order,spare`，把具名备件封签给工单；释放用 `order`，仅尚未装入的备件可回库 |
+| `machine spare-install` / `spare-remove` | 装入用 `order,component,report`，拆出用 `machine,component,report`。只在机构停稳、无未结实际动作时办理 |
+| `machine cancel-order` | `order`。仅未进维修且无关联故障的工单可撤，撤单释放尚未装入的封签备件 |
 | `machine trial` / `reinstate` | 试验用 `order,trial,direction,grade,passed,method,report`，方法为 `bench` 或 `isolated`。复役用 `order,trial` |
 | `machine locate` | `fault,instruction,round,candidate,source`。显式重开一轮用 `restart:true`，省略候选与来源 |
 
@@ -84,22 +90,29 @@ python3 -B -m unittest
 | 计划 | `ready` 可按顺序发令，`frozen` 等待从实位续算，`completed` 已完成，`cancelled` 已停止未来发令。已发段的保护继续有效 |
 | 指令 | `issued → arrived`，或 `issued → sealed → recovered`。受控恢复使用新指令和新回执 |
 | 故障 | `pending → repair → trial_pending → recovery_ready → recovering → closed`。无在途中断的故障可在复役后直接结清 |
+| 备件 | `stock ↔ sealed → installed → stock`。装入只能来自本工单封签，拆出记录随实物入档 |
 | 保管 | `outside` 尚未上板，`stored` 由绑定托盘承担保管，`departed` 已实际交车。空板仍保留实位 |
 
 | `status` 与 CLI 退出码 | 常见 `reason` |
 |---|---|
 | `accepted`，0 | `OK`。查询或审计返回提交序号与实体，核对使用 `ok` |
-| `rejected`，2 | `PALLET_CAPACITY`, `NODE_LIMIT`, `UNREACHABLE`, `SCALE_UNSUPPORTED`, `POSITION_BLOCKED`, `RESOURCE_COMMITTED`, `COMMITMENT_LOST`, `CLEARANCE_REQUIRED`, `CLEARANCE_CHANGED`, `DOOR_INTERLOCK`, `BAY_ISOLATED`, `COLLECTION_MISMATCH`, `SEGMENT_ORDER`, `RECEIPT_MISMATCH`, `STALE_GENERATION`, `STALE_VERSION`, `STALE_TIME`, `SELF_INSPECTION`, `TRIAL_SCOPE`, `CYCLE_THRESHOLD`, `RECOVERY_EVIDENCE`, `COMMAND_ID_CONFLICT`, `RECEIPT_CONFLICT` |
+| `rejected`，2 | `PALLET_CAPACITY`, `NODE_LIMIT`, `UNREACHABLE`, `SCALE_UNSUPPORTED`, `POSITION_BLOCKED`, `RESOURCE_COMMITTED`, `COMMITMENT_LOST`, `CLEARANCE_REQUIRED`, `CLEARANCE_CHANGED`, `DOOR_INTERLOCK`, `BAY_ISOLATED`, `COLLECTION_MISMATCH`, `SEGMENT_ORDER`, `RECEIPT_MISMATCH`, `STALE_GENERATION`, `STALE_VERSION`, `STALE_TIME`, `SELF_INSPECTION`, `TRIAL_SCOPE`, `CYCLE_THRESHOLD`, `RECOVERY_EVIDENCE`, `COMMAND_ID_CONFLICT`, `RECEIPT_CONFLICT`, `COMPONENT_VACANT`, `SERIAL_REQUIRED`, `SPARE_UNAVAILABLE`, `SPARE_INCOMPATIBLE`, `SPARE_NO_MARGIN`, `SPARE_NOT_SEALED`, `SPARE_OWNERSHIP`, `SLOT_OCCUPIED`, `SLOT_VACANT`, `ORDER_HAS_SPARE`, `ORDER_NOT_OPEN`, `ORDER_NOT_CANCELLABLE`, `INVALID_SPARE`, `INVALID_REPORT` |
 | `input_error`，3 | `REQUEST_FILE`, `INVALID_ENVELOPE`, `INVALID_DATA` |
 | `retry`，4 | `LOCK_BUSY`，整次请求可原样重试 |
 | `error` 或审计差异，5 | `STORAGE_ERROR`, `FIXTURE_CONFLICT`，或 `differences` 中逐对象实际值、重放值及来源序号 |
 
 `UNREACHABLE` 的明细给出具体 `OCCUPIED`、`UNKNOWN_COVERAGE`、`COMMITTED`、`SESSION_BOARD`、`EDGE_LIMIT` 或 `NODE_LIMIT` 及资源。搜路最多支持 9 个节点、7 块板。按板 ID、边 ID 推进并去重。样例的路线是 `B: U→Q`、`A: T→U→L→H`。机构代次、资格、占位与门授权在发令时复验。
 
+## 周转备件
+
+`machine register` 的 `rotating` 按安装位启用周转备件管理，未启用的安装位照原流程办理。启用位以序列号追踪实物：`spare-register` 登记适用安装位、考核方向与载荷档、检修档循环上限和带来源的期初用量，各机构对同一档使用相同口径。实物在 `stock`（在库）、`sealed`（工单封签）、`installed`（实装）之间流转，同一序列号任一时刻只在库房或装在一处。启用位的循环计次随实物走并逐回执入档，安装位自身不再累计；安装位空缺时机构不能发运动指令（`COMPONENT_VACANT`），原 `repair` 换件入口对启用位一律拒绝（`SERIAL_REQUIRED`）。拆出与装入只在机构停稳、无未结实际动作时办理；装入核对工单封签归属与目标安装位，装入记录作为该工单的维修依据，仍须独立匹配试验复役，代次检查与回执去重保持不变。
+
+领件承诺采用签发时拣出封存：`spare-claim` 把一只适配且有余量的具名备件封签给工单，后来的签领对同一序列号即拒绝，直到 `spare-release` 或 `cancel-order` 释放；释放与撤单只针对尚未装入的备件。以同一份库房初态看选择的后果：R、S 均有余量，M 工单两只都能用，稍后来的 N 工单只能用 R。M 封签 R 后 N 必须等 M 释放或正式撤单；若改为只承诺有货、装机时才定序列号，则 N 可受理但 M 先来装机也只能领 S。先各自检查工单候选、装机时拿第一只可用件的做法，在两笔请求争用唯一适配件时会出现两份可执行承诺，本实现不采用。工单 `spare` 字段为序列号即已领定实物，为 `null` 而库房有适配件即有货可领但尚未定件。
+
 ## 账务与交班
 
-`pallet.py` 管适配和保管，`routing.py` 按同时占位搜索，`bay.py` 管人员与门位，`machine.py` 管部件、试验及停机，`dispatch.py` 把承诺、指令和实到放进同一账务流程。`store.py` 保留命令和变更事实，使用 SQLite 唯一实占、唯一载车绑定、排他承诺及外键。审计按接受事实重建实体及占用索引，拒绝写入历史且没有实体变更。可在测试中在落位写入后、循环写入前注入存储失败，重新打开账文件核对事务回滚。
+`pallet.py` 管适配和保管，`routing.py` 按同时占位搜索，`bay.py` 管人员与门位，`machine.py` 管部件、周转备件、试验及停机，`dispatch.py` 把承诺、指令和实到放进同一账务流程。`store.py` 保留命令和变更事实，使用 SQLite 唯一实占、唯一载车绑定、排他承诺及外键。审计按接受事实重建实体及占用索引，拒绝写入历史且没有实体变更。可在测试中在落位写入后、循环写入前注入存储失败，重新打开账文件核对事务回滚。
 
-取车交班先准备外门、记录退出及独立清场，关闭并锁好外门。前几段维持内门锁闭，跨 H 的段落前打开内门。托盘到 H 后关锁内门，核准交付，记录外门本次实开及独立实交。停机交班保存故障段的最后可信落位，未知区域继续占用。检修工单、定位证据和匹配方向及等级的试验齐备后才能签发受控恢复。重新开门交班冻结未发段，新清场后以 `resume` 从实位续算，已到 Q 的 B 保持在 Q。
+取车交班先准备外门、记录退出及独立清场，关闭并锁好外门。前几段维持内门锁闭，跨 H 的段落前打开内门。托盘到 H 后关锁内门，核准交付，记录外门本次实开及独立实交。停机交班保存故障段的最后可信落位，未知区域继续占用。检修工单、定位证据和匹配方向及等级的试验齐备后才能签发受控恢复。重新开门交班冻结未发段，新清场后以 `resume` 从实位续算，已到 Q 的 B 保持在 Q。周转件交班从 `machine show` 读出每只备件的实装去向、逐回执计次档案和封签归属；换件冻结的旧计划以 `REPAIR_REVISION` 说明失效原因，复役后从当前实位重签。
 
-后续边界包括多交接间取车排队、跨搬运单元接驳、多改造时窗库位切换、按历次载荷谱折算疲劳、临时替代托盘与转板、长期滞留车辆保管移交、离线班组终端证据汇合、按取车期限优化重排。
+后续边界包括多交接间取车排队、跨搬运单元接驳、多改造时窗库位切换、按历次载荷谱折算疲劳、临时替代托盘与转板、长期滞留车辆保管移交、离线班组终端证据汇合、按取车期限优化重排、在途故障关联工单的周转件更换。

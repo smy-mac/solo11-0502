@@ -1,12 +1,16 @@
 """Configuration, component cycles, fault evidence and scoped reinstatement."""
 from .store import require
 
-ACTIONS = {'register','start-test','complete-test','fault','work-order','repair','trial','reinstate','locate'}
+ACTIONS = {'register','start-test','complete-test','fault','work-order','repair','trial','reinstate','locate',
+           'spare-register','spare-claim','spare-release','spare-install','spare-remove','cancel-order'}
 
 
-def register(ctx,machine,model,components,directions,grades):
+def register(ctx,machine,model,components,directions,grades,rotating=None):
     require(model and components and directions and grades,'INVALID_MACHINE')
     require(len(set(components))==len(components) and len(set(directions))==len(directions),'INVALID_MACHINE')
+    rotating=rotating or []
+    require(isinstance(rotating,list) and len(set(rotating))==len(rotating) and
+            all(isinstance(r,str) and r in components for r in rotating),'INVALID_MACHINE')
     covered=set()
     for g in grades:
         require(type(g['loaded']) is bool and type(g['max_mass']) is int and g['max_mass']>0 and g['id'] not in covered,
@@ -16,7 +20,9 @@ def register(ctx,machine,model,components,directions,grades):
                grades=grades,generation=1,active=None,stopped=ctx.id,qualification=1)
     for part,limit in components.items():
         require(type(limit) is int and limit>0,'INVALID_THRESHOLD')
-        ctx.create('component:'+machine+'/'+part, generation=1,revision=0,threshold=limit,cycles={},lifetime={},history=[])
+        extra={'rotating':True,'installed':None} if part in rotating else {}
+        ctx.create('component:'+machine+'/'+part, generation=1,revision=0,threshold=limit,cycles={},lifetime={},
+                   history=[],**extra)
     return {'machine':machine}
 
 
@@ -57,18 +63,33 @@ def qualify(ctx,machine,direction,grade,recovery=None):
                     for o in ctx.group('order').values()),'TRIAL_REQUIRED',key)
     for part in component_keys(machine,m):
         c=ctx.get(part)
-        require(c['cycles'].get(key,0)<c['threshold'],'CYCLE_THRESHOLD',part)
+        if c.get('rotating'):
+            serial=c['installed']
+            require(serial is not None,'COMPONENT_VACANT',part)
+            s=ctx.get('spare:'+serial)
+            require(s['cycles'].get(key,0)<s['threshold'],'CYCLE_THRESHOLD',part)
+        else:
+            require(c['cycles'].get(key,0)<c['threshold'],'CYCLE_THRESHOLD',part)
     require(not m['active'] or recovery is not None,'MACHINE_MOVING',machine)
 
 
 def cycle(ctx,machine,direction,grade,receipt):
     m=ctx.get('machine:'+machine); key=scope(ctx,machine,direction,grade)
+    spares={p.split('/')[-1]:ctx.get(p)['installed'] for p in component_keys(machine,m)
+            if ctx.get(p).get('rotating')}
     ctx.create('cycle:'+receipt,**ctx.evidence(machine=machine,direction=direction,grade=grade,
-                                                generations=generations(ctx,machine)))
+                                                generations=generations(ctx,machine),spares=spares))
     for part in component_keys(machine,m):
         c=ctx.get(part)
-        ctx.update(part,cycles=c['cycles'] | {key:c['cycles'].get(key,0)+1},
-                   lifetime=c['lifetime'] | {key:c['lifetime'].get(key,0)+1})
+        if c.get('rotating'):
+            serial=c['installed']
+            s=ctx.get('spare:'+serial)
+            count=s['cycles'].get(key,0)+1
+            ctx.update('spare:'+serial,cycles=s['cycles'] | {key:count},
+                       usage=s['usage']+[ctx.evidence(machine=machine,scope=key,receipt=receipt,count=count)])
+        else:
+            ctx.update(part,cycles=c['cycles'] | {key:c['cycles'].get(key,0)+1},
+                       lifetime=c['lifetime'] | {key:c['lifetime'].get(key,0)+1})
     ctx.update('machine:'+machine,active=None,stopped=receipt)
 
 
@@ -134,10 +155,17 @@ def work_order(ctx,order,machine,direction,grade,fault=None):
         require((f['machine'],f['scope'],f['status'])==(machine,key,'pending') and ctx.time>=f['time'],'FAULT_SCOPE')
         ctx.update('fault:'+fault,status='repair',owner=ctx.actor,order=order)
     else:
-        require(not m['active'] and any(ctx.get(p)['cycles'].get(key,0)>=ctx.get(p)['threshold']
-                                       for p in component_keys(machine,m)),'WORK_ORDER_NOT_DUE')
+        def due(part):
+            c=ctx.get(part)
+            if not c.get('rotating'):
+                return c['cycles'].get(key,0)>=c['threshold']
+            if c['installed'] is None:
+                return True
+            s=ctx.get('spare:'+c['installed'])
+            return s['cycles'].get(key,0)>=s['threshold']
+        require(not m['active'] and any(due(p) for p in component_keys(machine,m)),'WORK_ORDER_NOT_DUE')
     return ctx.create('order:'+order,**ctx.evidence(machine=machine,direction=direction,grade=grade,
-                      scope=key,fault=fault,status='open',generations=generations(ctx,machine)))
+                      scope=key,fault=fault,status='open',spare=None,generations=generations(ctx,machine)))
 
 
 def repair(ctx,order,component,replacement,report,reset=False):
@@ -148,7 +176,9 @@ def repair(ctx,order,component,replacement,report,reset=False):
     require(m['active'] is None or f and f['instruction'] and m['active']=='instruction:'+f['instruction'],
             'MACHINE_MOVING')
     key='component:'+machine+'/'+component
-    c=ctx.get(key); count=c['cycles'].get(o['scope'],0)
+    c=ctx.get(key)
+    require(not c.get('rotating'),'SERIAL_REQUIRED',key)
+    count=c['cycles'].get(o['scope'],0)
     require(count<c['threshold'] or reset,'COUNTER_RESET_REQUIRED')
     history=c['history']+([ctx.evidence(scope=o['scope'],count=count,order=order,report=report)] if reset else [])
     ctx.update(key,generation=c['generation']+int(replacement),revision=c['revision']+1,history=history,
@@ -211,3 +241,107 @@ def locate(ctx,fault,instruction,round,candidate=None,source=None,restart=False)
     match=len(evidence)==2 and evidence[0]['candidate']==candidate
     return ctx.update('fault:'+fault,observations=evidence,location=candidate if match else None,
                       location_version=f['location_version']+1,location_conflict=len(evidence)==2 and not match)
+
+
+def spare_register(ctx,spare,component,direction,grade,threshold,cycles,source):
+    require(all(isinstance(v,str) and v.strip() for v in (spare,component,direction,grade,source)),'INVALID_SPARE')
+    require(type(threshold) is int and threshold>0 and type(cycles) is int and 0<=cycles<threshold,'INVALID_SPARE')
+    key=direction+'|'+grade
+    ctx.create('spare:'+spare,component=component,direction=direction,grade=grade,scope=key,threshold=threshold,
+               cycles={key:cycles} if cycles else {},status='stock',machine=None,order=None,
+               history=[ctx.evidence(kind='registered',count=cycles,source=source)],
+               usage=[ctx.evidence(kind='opening',scope=key,count=cycles,source=source)] if cycles else [])
+    return {'spare':spare,'status':'stock','scope':key}
+
+
+def adaptable(ctx,machine,scope,spare):
+    key='component:'+machine+'/'+spare['component']
+    if key not in ctx.items or not ctx.items[key].get('rotating') or spare['scope']!=scope:
+        return 'SPARE_INCOMPATIBLE'
+    if spare['cycles'].get(scope,0)>=spare['threshold']:
+        return 'SPARE_NO_MARGIN'
+    return None
+
+
+def spare_claim(ctx,order,spare):
+    o=ctx.get('order:'+order)
+    require(o['status']=='open','ORDER_NOT_OPEN',o['status'])
+    require(o['spare'] is None,'ORDER_HAS_SPARE',o['spare'])
+    s=ctx.get('spare:'+spare)
+    require(s['status']=='stock','SPARE_UNAVAILABLE',s['status'])
+    reason=adaptable(ctx,o['machine'],o['scope'],s)
+    require(reason is None,reason,spare)
+    ctx.update('spare:'+spare,status='sealed',order=order,
+               history=s['history']+[ctx.evidence(kind='sealed',order=order)])
+    ctx.update('order:'+order,spare=spare)
+    return {'order':order,'spare':spare,'status':'sealed'}
+
+
+def spare_release(ctx,order):
+    o=ctx.get('order:'+order)
+    serial=o['spare']
+    require(serial is not None,'SPARE_NOT_SEALED',order)
+    s=ctx.get('spare:'+serial)
+    require(s['status']=='sealed' and s['order']==order,'SPARE_NOT_SEALED',serial)
+    ctx.update('spare:'+serial,status='stock',order=None,
+               history=s['history']+[ctx.evidence(kind='released',order=order)])
+    ctx.update('order:'+order,spare=None)
+    return {'order':order,'spare':serial,'status':'stock'}
+
+
+def cancel_order(ctx,order):
+    o=ctx.get('order:'+order)
+    require(o['status']=='open' and not o['fault'],'ORDER_NOT_CANCELLABLE',o['status'])
+    if o['spare']:
+        s=ctx.get('spare:'+o['spare'])
+        ctx.update('spare:'+o['spare'],status='stock',order=None,
+                   history=s['history']+[ctx.evidence(kind='released',order=order)])
+    return ctx.update('order:'+order,status='cancelled',spare=None)
+
+
+def spare_install(ctx,order,component,report):
+    o=ctx.get('order:'+order); machine=o['machine']; m=ctx.get('machine:'+machine)
+    require(o['status']=='open' and ctx.time>=o['time'] and isinstance(report,str) and report.strip() and
+            o['generations']==generations(ctx,machine),'REPAIR_BLOCKED')
+    require(m['active'] is None,'MACHINE_MOVING',machine)
+    serial=o['spare']
+    require(serial is not None,'SPARE_NOT_SEALED',order)
+    s=ctx.get('spare:'+serial)
+    require(s['status']=='sealed' and s['order']==order,'SPARE_OWNERSHIP',serial)
+    require(s['component']==component,'SPARE_INCOMPATIBLE',component)
+    key='component:'+machine+'/'+component
+    c=ctx.get(key)
+    require(c.get('rotating'),'SPARE_INCOMPATIBLE',key)
+    require(c['installed'] is None,'SLOT_OCCUPIED',key)
+    ctx.update(key,generation=c['generation']+1,revision=c['revision']+1,installed=serial)
+    ctx.update('spare:'+serial,status='installed',machine=machine,order=None,
+               history=s['history']+[ctx.evidence(kind='installed',machine=machine,order=order)])
+    ctx.update('machine:'+machine,generation=m['generation']+1,qualification=m['qualification']+1)
+    invalidate(ctx,machine,'REPAIR_REVISION')
+    if o['fault']:
+        f=ctx.get('fault:'+o['fault'])
+        ctx.update('fault:'+o['fault'],status='trial_pending',owner=ctx.actor,round=f['round']+1,
+                   observations=[],location=None,location_version=f['location_version']+1,
+                   location_since=ctx.time,location_conflict=False)
+    return ctx.update('order:'+order,status='trial_pending',
+                      repair=ctx.evidence(component=component,report=report,serial=serial,
+                                          revision=c['revision']+1,generations=generations(ctx,machine)))
+
+
+def spare_remove(ctx,machine,component,report):
+    m=ctx.get('machine:'+machine)
+    require(m['active'] is None,'MACHINE_MOVING',machine)
+    require(isinstance(report,str) and report.strip(),'INVALID_REPORT')
+    key='component:'+machine+'/'+component
+    c=ctx.get(key)
+    require(c.get('rotating'),'SPARE_INCOMPATIBLE',key)
+    serial=c['installed']
+    require(serial is not None,'SLOT_VACANT',key)
+    s=ctx.get('spare:'+serial)
+    require(s['status']=='installed' and s['machine']==machine,'SPARE_OWNERSHIP',serial)
+    ctx.update(key,revision=c['revision']+1,installed=None)
+    ctx.update('spare:'+serial,status='stock',machine=None,
+               history=s['history']+[ctx.evidence(kind='removed',machine=machine,report=report)])
+    ctx.update('machine:'+machine,generation=m['generation']+1)
+    invalidate(ctx,machine,'REPAIR_REVISION')
+    return {'spare':serial,'machine':machine,'component':component,'status':'stock'}
