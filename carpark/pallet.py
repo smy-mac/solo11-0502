@@ -1,7 +1,7 @@
 """Vehicle custody and fixed-orientation geometry."""
 from .store import require
 
-ACTIONS = {'configure','register','load','route'}
+ACTIONS = {'configure','register','load','route','configure-isolation'}
 
 
 def dimensions(values):
@@ -98,3 +98,8 @@ def load(ctx, session, vehicle, board, receipt):
 def route(ctx, kind, vehicle, target, session, config_version):
     from .routing import search
     return search(ctx, kind, vehicle, target, session, config_version)
+
+
+def configure_isolation(ctx, source, personnel, zones, edges, tests):
+    from .isolation import configure
+    return configure(ctx, source=source, personnel=personnel, zones=zones, edges=edges, tests=tests)

@@ -72,8 +72,8 @@ def cycle(ctx,machine,direction,grade,receipt):
     ctx.update('machine:'+machine,active=None,stopped=receipt)
 
 
-def start_test(ctx,machine,test,direction,grade):
-    from . import pallet
+def start_test(ctx,machine,test,direction,grade,confirm=None):
+    from . import isolation, pallet
     m=ctx.get('machine:'+machine)
     require(any(g['id']==grade and not g['loaded'] for g in m['grades']),'TEST_REQUIRES_EMPTY')
     carriers={k for k,n in ctx.group('node').items() if n.get('machine')==machine}
@@ -81,6 +81,7 @@ def start_test(ctx,machine,test,direction,grade):
             'MACHINE_OCCUPIED')
     require('lock:machine:'+machine not in ctx.items,'RESOURCE_COMMITTED')
     qualify(ctx,machine,direction,grade)
+    isolation.authorize_test(ctx,machine,test,direction,grade,confirm)
     ctx.create('test:'+test,**ctx.evidence(machine=machine,direction=direction,grade=grade,
                                          status='running',generations=generations(ctx,machine)))
     return ctx.update('machine:'+machine,active='test:'+test,stopped=None)

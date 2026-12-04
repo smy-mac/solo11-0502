@@ -1,7 +1,8 @@
 """Handover evidence, door interlock and transfer of custody."""
+from . import isolation
 from .store import require
 
-ACTIONS = {'open-session','door','exit','witness','incident','release','collect','close-session'}
+ACTIONS = {'open-session','door','exit','witness','incident','release','collect','close-session','gate'}
 LOCKED, CLOSED, OPEN = 'locked','closed','open'
 
 
@@ -17,7 +18,8 @@ def stopped(ctx):
 
 def personnel_access(ctx):
     h=ctx.get('bay:H')
-    require(not h['incident'] and h['inner']==LOCKED and h['outer']==OPEN and stopped(ctx),'PERSONNEL_INTERLOCK')
+    require(not h['incident'] and h['inner']==LOCKED and h['outer']==OPEN,'PERSONNEL_INTERLOCK')
+    isolation.require_personnel_safe(ctx)
 
 
 def open_session(ctx, session, kind, vehicle, board, requester, attendant):
@@ -26,11 +28,12 @@ def open_session(ctx, session, kind, vehicle, board, requester, attendant):
     if 'bay:H' not in ctx.items:
         ctx.create('bay:H',inner=LOCKED,outer=LOCKED,opening=0,session=None,incident=None,last_time=-1)
     h=ctx.get('bay:H')
-    require(h['session'] is None and not h['incident'] and h['inner']==h['outer']==LOCKED and stopped(ctx),'BAY_BUSY')
+    require(h['session'] is None and not h['incident'] and h['inner']==h['outer']==LOCKED,'BAY_BUSY')
+    isolation.require_personnel_safe(ctx)
     require(ctx.time >= h['last_time'],'STALE_TIME')
     ctx.create('session:'+session,kind=kind,vehicle=vehicle,board=board,requester=requester,
                attendant=attendant,status='active',exit=None,clearance=None,release=None,eligible=None,
-               opened=ctx.time)
+               admission=None,opened=ctx.time)
     ctx.update('bay:H',session=session,last_time=ctx.time)
     return {'session':session}
 
@@ -58,7 +61,8 @@ def transfer_ready(ctx,s):
     b=ctx.get('pallet:'+s['board'])
     h=ctx.get('bay:H')
     require(s['kind']=='retrieve' and b['position']=='H' and b['vehicle']==s['vehicle'] and
-            h['inner']==LOCKED and not h['incident'] and stopped(ctx),'RELEASE_BLOCKED')
+            h['inner']==LOCKED and not h['incident'],'RELEASE_BLOCKED')
+    isolation.require_personnel_safe(ctx)
 
 
 def door(ctx,session,side,state,purpose=None):
@@ -70,7 +74,7 @@ def door(ctx,session,side,state,purpose=None):
     require(ctx.time >= h['last_time'],'STALE_TIME')
     require(not h['incident'],'BAY_ISOLATED')
     require((h[side],state) in {(LOCKED,CLOSED),(CLOSED,LOCKED),(CLOSED,OPEN),(OPEN,CLOSED)},'DOOR_TRANSITION')
-    require(stopped(ctx),'MACHINE_MOVING')
+    isolation.require_personnel_safe(ctx)
     if side=='outer' or h['outer']!=LOCKED:
         require(h['inner']==LOCKED or side=='inner' and state==LOCKED,'PERSONNEL_INTERLOCK')
     if side=='inner' and state in (OPEN,CLOSED) and h[side]!=OPEN:
@@ -78,16 +82,29 @@ def door(ctx,session,side,state,purpose=None):
     if state==OPEN:
         require(h['outer' if side=='inner' else 'inner']==LOCKED,'DOOR_INTERLOCK')
     if side=='outer' and state==OPEN:
-        eligible=None
+        eligible=None; admission=None
+        # The current physical isolation is re-judged at the moment the outer
+        # door actually opens, independent of any previously granted credential.
+        cfg=isolation.config(ctx)
+        if cfg is not None:
+            protected=[]
+            current_adm=s.get('admission')
+            if current_adm and current_adm['opening']==h['opening']:
+                protected.append(current_adm['zone'])
+            require(isolation.isolation_holds(ctx,cfg,protected),'ISOLATION_LOST')
         if purpose=='collect':
             require(s['release'] and s['release']['opening']==h['opening'],'RELEASE_REQUIRED')
             require(ctx.time>=s['release']['time'],'STALE_TIME')
             transfer_ready(ctx,s)
             eligible=ctx.evidence(opening=h['opening']+1,release=s['release']['evidence'])
+            admission=s.get('admission')
+            if admission:
+                require(admission['opening']==h['opening'],'RELEASE_REQUIRED')
+                admission=admission | {'opening':h['opening']+1}
         elif s['kind']=='retrieve':
             require(purpose=='prepare' and occupant(ctx,'H') is None and 'H' not in unknown(ctx),'PREPARATION_BLOCKED')
         h=ctx.update('bay:H',opening=h['opening']+1)
-        ctx.update('session:'+session,exit=None,clearance=None,release=None,eligible=eligible)
+        ctx.update('session:'+session,exit=None,clearance=None,release=None,eligible=eligible,admission=admission)
         freeze(ctx,session,'OUTER_REOPENED')
     elif side=='outer' and state==CLOSED:
         ctx.update('session:'+session,eligible=None)
@@ -126,11 +143,16 @@ def incident(ctx,session,side,state,observation,verify=False,inner=None,outer=No
                       incident=ctx.evidence(side=side,state=state,observation=observation,conflict=conflict))
 
 
-def release(ctx,session):
+def release(ctx,session,test=None):
     h,s=ctx.get('bay:H'),active(ctx,session)
     transfer_ready(ctx,s)
     require(h['outer']==LOCKED and ctx.time>=h['last_time'],'RELEASE_BLOCKED')
-    return ctx.update('session:'+session,release=ctx.evidence(opening=h['opening']))
+    admission=isolation.build_admission(ctx,session,test) if test is not None else None
+    return ctx.update('session:'+session,release=ctx.evidence(opening=h['opening']),admission=admission)
+
+
+def gate(ctx,session,gate,state,confirm=None):
+    return isolation.confirm_gate(ctx,session,gate,state,confirm)
 
 
 def collect(ctx,session,vehicle,board,recipient,receipt):
@@ -150,7 +172,8 @@ def collect(ctx,session,vehicle,board,recipient,receipt):
 def close_session(ctx,session):
     h,s=ctx.get('bay:H'),ctx.get('session:'+session)
     require(h['session']==session and h['inner']==h['outer']==LOCKED and not h['incident']
-            and stopped(ctx) and ctx.time>=h['last_time'],'SESSION_CLOSE_BLOCKED')
+            and ctx.time>=h['last_time'],'SESSION_CLOSE_BLOCKED')
+    isolation.require_personnel_safe(ctx)
     require(not any(p['request']['session']==session and p['status'] in ('ready','frozen')
                     for p in ctx.group('plan').values()),'SESSION_HAS_PLAN')
     require(s['status']=='collected' or s['kind']=='store' and any(
