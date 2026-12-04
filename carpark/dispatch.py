@@ -42,9 +42,20 @@ def clearance_stamp(ctx,session):
             'session_version':s['version'],'door_version':h['version']}
 
 
-def reserve(ctx,plan,kind,vehicle,target,session,config_version,steps=None):
+def reserve(ctx,plan,kind,vehicle,target,session,config_version,steps=None,proposal=None):
     request=dict(kind=kind,vehicle=vehicle,target=target,session=session,config_version=config_version)
-    proposed=routing.search(ctx,**request)['steps']
+    if proposal is None:
+        proposed=routing.search(ctx,**request)['steps']
+    else:
+        verdict=ctx.get('proposal:'+proposal)
+        require(verdict['request']==request,'STALE_PROPOSAL')
+        current=bay.active(ctx,session)
+        require((kind,vehicle)==(current['kind'],current['vehicle']),'SESSION_MISMATCH')
+        require((target=='H')==(kind=='retrieve'),'INVALID_TARGET')
+        now=routing.inputs(ctx,session)
+        changed=sorted(k for k in now.keys()|verdict['inputs'].keys() if now.get(k)!=verdict['inputs'].get(k))
+        require(not changed,'STALE_ROUTE',changed)
+        proposed=verdict['steps']
     require(steps is None or steps==proposed,'STALE_PROPOSAL')
     qualification(ctx,proposed)
     stamp=clearance_stamp(ctx,session)

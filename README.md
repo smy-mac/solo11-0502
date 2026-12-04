@@ -59,7 +59,7 @@ python3 -B -m unittest
 | `pallet configure` | `source, nodes, edges, (recovery)`。节点按 ID 提供 `limit, kind, level, (machine)`。边提供 `id, src, dst, machine, direction, limit, (carrier)`。恢复边另有 `original`，边内位置写作 `inside:<边ID>` |
 | `pallet register` | `source, revision, (vehicle), (board), (opening)`。`vehicle` 包含 `id,size`，`board` 包含 `id,position,size,capacity,(vehicle)` |
 | `pallet load` | `session, vehicle, board, receipt` |
-| `pallet route` / `reserve` | `kind, vehicle, target, session, config_version`。`reserve` 另需 `plan`，可附上 `route` 返回的 `steps` 复验 |
+| `pallet route` / `reserve` | `kind, vehicle, target, session, config_version`。`route` 可附 `budget` 限定联合占位检查次数。`reserve` 另需 `plan`，可附上 `route` 返回的 `steps` 复验，或附 `proposal` 直接引用本库留存的该次 `route` 裁定 |
 | `pallet issue` / `resume` / `cancel` | `issue` 用 `plan,revision,segment`，`resume` 用 `plan,revision`，`cancel` 用 `plan` |
 | `pallet arrive` | `instruction,segment,generation,components,board,src,dst,direction,receipt` |
 | `pallet recover` | `fault,edge,location_version` |
@@ -89,12 +89,12 @@ python3 -B -m unittest
 | `status` 与 CLI 退出码 | 常见 `reason` |
 |---|---|
 | `accepted`，0 | `OK`。查询或审计返回提交序号与实体，核对使用 `ok` |
-| `rejected`，2 | `PALLET_CAPACITY`, `NODE_LIMIT`, `UNREACHABLE`, `SCALE_UNSUPPORTED`, `POSITION_BLOCKED`, `RESOURCE_COMMITTED`, `COMMITMENT_LOST`, `CLEARANCE_REQUIRED`, `CLEARANCE_CHANGED`, `DOOR_INTERLOCK`, `BAY_ISOLATED`, `COLLECTION_MISMATCH`, `SEGMENT_ORDER`, `RECEIPT_MISMATCH`, `STALE_GENERATION`, `STALE_VERSION`, `STALE_TIME`, `SELF_INSPECTION`, `TRIAL_SCOPE`, `CYCLE_THRESHOLD`, `RECOVERY_EVIDENCE`, `COMMAND_ID_CONFLICT`, `RECEIPT_CONFLICT` |
+| `rejected`，2 | `PALLET_CAPACITY`, `NODE_LIMIT`, `UNREACHABLE`, `SCALE_UNSUPPORTED`, `POSITION_BLOCKED`, `RESOURCE_COMMITTED`, `COMMITMENT_LOST`, `CLEARANCE_REQUIRED`, `CLEARANCE_CHANGED`, `DOOR_INTERLOCK`, `BAY_ISOLATED`, `COLLECTION_MISMATCH`, `SEGMENT_ORDER`, `RECEIPT_MISMATCH`, `STALE_GENERATION`, `STALE_VERSION`, `STALE_TIME`, `SELF_INSPECTION`, `TRIAL_SCOPE`, `CYCLE_THRESHOLD`, `RECOVERY_EVIDENCE`, `COMMAND_ID_CONFLICT`, `RECEIPT_CONFLICT`, `INVALID_BUDGET`, `SEARCH_INCOMPLETE`, `STALE_ROUTE` |
 | `input_error`，3 | `REQUEST_FILE`, `INVALID_ENVELOPE`, `INVALID_DATA` |
 | `retry`，4 | `LOCK_BUSY`，整次请求可原样重试 |
 | `error` 或审计差异，5 | `STORAGE_ERROR`, `FIXTURE_CONFLICT`，或 `differences` 中逐对象实际值、重放值及来源序号 |
 
-`UNREACHABLE` 的明细给出具体 `OCCUPIED`、`UNKNOWN_COVERAGE`、`COMMITTED`、`SESSION_BOARD`、`EDGE_LIMIT` 或 `NODE_LIMIT` 及资源。搜路最多支持 9 个节点、7 块板。按板 ID、边 ID 推进并去重。样例的路线是 `B: U→Q`、`A: T→U→L→H`。机构代次、资格、占位与门授权在发令时复验。
+`UNREACHABLE` 的明细给出具体 `OCCUPIED`、`UNKNOWN_COVERAGE`、`COMMITTED`、`SESSION_BOARD`、`EDGE_LIMIT` 或 `NODE_LIMIT` 及资源。搜路最多支持 9 个节点、7 块板。搜索按预计总段数（已走段数加余下段数估计）推进，同值按板 ID、边 ID 的原路线顺序去重；余下段数默认在只保留主板与静态最短路沿线挡板的松弛占位空间中精确求得，被省略的占位、挡板、尺寸、承诺与未知覆盖约束只会放宽问题，估计不虚增。`route` 附 `budget` 时，每个完整占位第一次被检查（是否到达目标或能走哪些后继，含初始与目标占位）计一次；额度内不能证出最短并定下同长最先路线时拒绝 `SEARCH_INCOMPLETE`，明细给出已用次数，不留下提案。成功的 `route` 把步序、检查数与寻路输入版本留存为 `proposal:<命令ID>`；`reserve` 附 `proposal` 即复用该裁定，不再重新搜索，但预留当时仍核资格、会话与资源，寻路输入版本任一变化拒绝 `STALE_ROUTE` 提示重查，核对引用与建立预留在同一写事务完成。样例的路线是 `B: U→Q`、`A: T→U→L→H`。机构代次、资格、占位与门授权在发令时复验。
 
 ## 账务与交班
 

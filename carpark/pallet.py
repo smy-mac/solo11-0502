@@ -95,6 +95,11 @@ def load(ctx, session, vehicle, board, receipt):
     return {'position':'H','vehicle':vehicle,'board':board}
 
 
-def route(ctx, kind, vehicle, target, session, config_version):
-    from .routing import search
-    return search(ctx, kind, vehicle, target, session, config_version)
+def route(ctx, kind, vehicle, target, session, config_version, budget=None):
+    from . import routing
+    require(budget is None or type(budget) is int and budget >= 1, 'INVALID_BUDGET')
+    result = routing.search(ctx, kind, vehicle, target, session, config_version, budget=budget)
+    ctx.create('proposal:'+ctx.id, **ctx.evidence(request=result['request'], steps=result['steps'],
+                                                 checks=result['checks'],
+                                                 inputs=routing.inputs(ctx, session)))
+    return result | {'proposal': ctx.id}
