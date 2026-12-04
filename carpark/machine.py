@@ -97,7 +97,13 @@ def complete_test(ctx,test,receipt):
 
 def invalidate(ctx,machine,reason):
     for pid,p in ctx.group('plan').items():
-        if p['status'] in ('ready','frozen') and any(s['machine']==machine for s in p['steps'][p['cursor']:]):
+        if p['status'] not in ('ready','frozen'):
+            continue
+        if p.get('parallel'):
+            remaining=[s for n,s in enumerate(p['steps'],1) if n not in p['done']]
+        else:
+            remaining=p['steps'][p['cursor']:]
+        if any(s['machine']==machine for s in remaining):
             ctx.update('plan:'+pid,status='frozen',reason=reason)
 
 

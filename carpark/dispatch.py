@@ -13,7 +13,7 @@ def commit_resources(ctx,plan,resources):
     current=owned(ctx,plan)
     for r in sorted(resources-current):
         require('lock:'+r not in ctx.items,'RESOURCE_COMMITTED',r)
-        ctx.create('lock:'+r,plan=plan)
+        ctx.create('lock:'+r,plan=plan,**ctx.evidence())
     for r in current-resources:
         del ctx.items['lock:'+r]
 
@@ -42,15 +42,18 @@ def clearance_stamp(ctx,session):
             'session_version':s['version'],'door_version':h['version']}
 
 
-def reserve(ctx,plan,kind,vehicle,target,session,config_version,steps=None):
+def reserve(ctx,plan,kind,vehicle,target,session,config_version,steps=None,parallel=False):
+    require(type(parallel) is bool,'INVALID_DATA')
     request=dict(kind=kind,vehicle=vehicle,target=target,session=session,config_version=config_version)
     proposed=routing.search(ctx,**request)['steps']
     require(steps is None or steps==proposed,'STALE_PROPOSAL')
     qualification(ctx,proposed)
     stamp=clearance_stamp(ctx,session)
-    p=ctx.create('plan:'+plan,request=request,steps=proposed,cursor=0,revision=1,active=None,
+    p=ctx.create('plan:'+plan,request=request,steps=proposed,cursor=0,revision=1,parallel=parallel,
+                 active=[] if parallel else None,
                  status='ready' if proposed else 'completed',stamp=stamp,
-                 dependencies=dependencies(ctx,proposed),reason=None)
+                 dependencies=dependencies(ctx,proposed),reason=None,
+                 **({'done':[]} if parallel else {}))
     commit_resources(ctx,plan,needed(proposed))
     return p
 
@@ -65,7 +68,7 @@ def exact_position(ctx,step):
             'POSITION_BLOCKED',sorted(coverage))
 
 
-def record_instruction(ctx,plan,p,step,instruction,grade,fault=None,location_version=None):
+def record_instruction(ctx,plan,p,step,instruction,grade,fault=None,location_version=None,segment=None):
     m=step['machine']; board=step['board']
     coverage={step['src'],step['dst']}
     if step.get('carrier'):
@@ -73,20 +76,32 @@ def record_instruction(ctx,plan,p,step,instruction,grade,fault=None,location_ver
     if fault:
         coverage.update(ctx.get('pallet:'+board)['unknown']['coverage'])
     record=ctx.create('instruction:'+instruction,**ctx.evidence(plan=plan,revision=p['revision'],
-                      segment=p['cursor']+1,step=step,grade=grade,status='issued',fault=fault,
-                      location_version=location_version,**machine.generations(ctx,m)))
+                      segment=p['cursor']+1 if segment is None else segment,step=step,grade=grade,
+                      status='issued',fault=fault,location_version=location_version,
+                      **machine.generations(ctx,m)))
     ctx.update('pallet:'+board,position=None,unknown=dict(instruction=instruction,coverage=sorted(coverage),
                last_trusted=(ctx.get('pallet:'+board)['unknown'] or {}).get('last_trusted',step['src'])))
     ctx.update('machine:'+m,active='instruction:'+instruction,stopped=None)
-    ctx.update('plan:'+plan,active=instruction)
+    if p.get('parallel'):
+        ctx.update('plan:'+plan,active=p['active']+[instruction])
+    else:
+        ctx.update('plan:'+plan,active=instruction)
     return dict(record,instruction=instruction)
 
 
 def issue(ctx,plan,revision,segment):
     p=ctx.get('plan:'+plan)
-    require(p['status']=='ready' and not p['active'],'PLAN_NOT_READY',p['reason'])
-    require((revision,segment)==(p['revision'],p['cursor']+1),'SEGMENT_ORDER')
-    s=p['steps'][p['cursor']]
+    parallel=bool(p.get('parallel'))
+    if parallel:
+        require(p['status']=='ready','PLAN_NOT_READY',p['reason'])
+        flying={ctx.get('instruction:'+x)['segment'] for x in p['active']}
+        require(revision==p['revision'] and 1<=segment<=len(p['steps']) and
+                segment not in p['done'] and segment not in flying,'SEGMENT_ORDER')
+        s=p['steps'][segment-1]
+    else:
+        require(p['status']=='ready' and not p['active'],'PLAN_NOT_READY',p['reason'])
+        require((revision,segment)==(p['revision'],p['cursor']+1),'SEGMENT_ORDER')
+        s=p['steps'][p['cursor']]
     require(routing.resources(s)<=owned(ctx,plan),'COMMITMENT_LOST')
     exact_position(ctx,s)
     stamp=clearance_stamp(ctx,p['request']['session'])
@@ -98,7 +113,15 @@ def issue(ctx,plan,revision,segment):
     grade=machine.classify(ctx,s)
     machine.qualify(ctx,s['machine'],s['direction'],grade)
     ctx.update('plan:'+plan,stamp=stamp)
-    return record_instruction(ctx,plan,p,s,ctx.id,grade)
+    record=record_instruction(ctx,plan,p,s,ctx.id,grade,segment=segment if parallel else None)
+    if parallel:
+        # This plan's own issue bumped its machine and board. Track those
+        # versions so they are not mistaken for external change later.
+        deps=dict(p['dependencies'])
+        deps['machine:'+s['machine']]=ctx.get('machine:'+s['machine'])['version']
+        deps['pallet:'+s['board']]=ctx.get('pallet:'+s['board'])['version']
+        ctx.update('plan:'+plan,dependencies=deps)
+    return record
 
 
 def arrive(ctx,instruction,segment,generation,components,board,src,dst,direction,receipt):
@@ -111,7 +134,9 @@ def arrive(ctx,instruction,segment,generation,components,board,src,dst,direction
     require(g==machine.generations(ctx,m)=={k:i[k] for k in g},'STALE_GENERATION')
     require(ctx.time>=i['time'],'STALE_TIME')
     p=ctx.get('plan:'+i['plan']); b=ctx.get('pallet:'+board)
-    require(p['active']==instruction and ctx.get('machine:'+m)['active']=='instruction:'+instruction and
+    parallel=bool(p.get('parallel'))
+    require((instruction in p['active'] if parallel else p['active']==instruction) and
+            ctx.get('machine:'+m)['active']=='instruction:'+instruction and
             b['position'] is None and b['unknown']['instruction']==instruction,'MOVEMENT_NOT_ACTIVE')
     require(pallet.occupant(ctx,dst) is None and 'node:'+dst in owned(ctx,i['plan']),'POSITION_BLOCKED',dst)
     if i['fault']:
@@ -120,15 +145,44 @@ def arrive(ctx,instruction,segment,generation,components,board,src,dst,direction
     ctx.update('pallet:'+board,position=dst,unknown=None,last_receipt=receipt)
     machine.cycle(ctx,m,direction,i['grade'],receipt)
     ctx.update('instruction:'+instruction,status='arrived',receipt=receipt,arrival=ctx.evidence(position=dst))
-    cursor=p['cursor']+1
     if i['fault']:
+        f=ctx.get('fault:'+i['fault'])
         ctx.update('instruction:'+f['instruction'],status='recovered',recovery=instruction)
         ctx.update('fault:'+i['fault'],status='closed',resolution=receipt,owner=ctx.actor)
         ctx.update('order:'+f['order'],status='closed',resolution=receipt)
-        commit_resources(ctx,i['plan'],set())
-        ctx.update('plan:'+i['plan'],active=None,status='frozen' if p['status']!='cancelled' else 'cancelled',
-                   reason='RECOVERED_REPLAN')
+        if parallel:
+            remaining=[x for x in p['active'] if x not in (instruction,f['instruction'])]
+            keep=set().union(*(routing.resources(ctx.get('instruction:'+x)['step']) for x in remaining))
+            commit_resources(ctx,i['plan'],keep)
+            ctx.update('plan:'+i['plan'],active=remaining,
+                       status='frozen' if p['status']!='cancelled' else 'cancelled',reason='RECOVERED_REPLAN')
+        else:
+            commit_resources(ctx,i['plan'],set())
+            ctx.update('plan:'+i['plan'],active=None,status='frozen' if p['status']!='cancelled' else 'cancelled',
+                       reason='RECOVERED_REPLAN')
+    elif parallel:
+        # Completion is tracked per segment identity, never by counting
+        # receipts: a later segment arriving first must not mark earlier
+        # segments done.
+        done=sorted(p['done']+[i['segment']])
+        remaining=[x for x in p['active'] if x!=instruction]
+        prior=p['dependencies'].copy()
+        # This plan's own issues and arrivals advanced the versions they
+        # changed. Any other gap is external and fails the next issue.
+        for key in prior:
+            if ctx.before[key]['version']==prior[key]:
+                prior[key]=ctx.items[key]['version']
+        status=p['status']
+        if status=='cancelled':
+            if not remaining:
+                commit_resources(ctx,i['plan'],set())
+        elif len(done)==len(p['steps']):
+            commit_resources(ctx,i['plan'],set())
+            status='completed'
+        ctx.update('plan:'+i['plan'],active=remaining,done=done,cursor=len(done),
+                   dependencies=prior,status=status)
     else:
+        cursor=p['cursor']+1
         prior=p['dependencies'].copy()
         # This instruction changed its board and machine once on issue. Only
         # advance those dependencies if no external change intervened.
@@ -149,7 +203,16 @@ def arrive(ctx,instruction,segment,generation,components,board,src,dst,direction
 def cancel(ctx,plan):
     p=ctx.get('plan:'+plan)
     require(p['status'] in ('ready','frozen'),'PLAN_NOT_READY')
-    if p['active']:
+    if p.get('parallel'):
+        flying=[ctx.get('instruction:'+x) for x in p['active']]
+        if not flying:
+            keep=set()
+        elif any(i['status']=='sealed' or i['fault'] for i in flying):
+            keep=owned(ctx,plan)
+        else:
+            keep=set().union(*(routing.resources(i['step']) for i in flying))
+        commit_resources(ctx,plan,keep)
+    elif p['active']:
         i=ctx.get('instruction:'+p['active'])
         commit_resources(ctx,plan,owned(ctx,plan) if i['status']=='sealed' or i['fault'] else routing.resources(i['step']))
     else:
@@ -166,9 +229,12 @@ def resume(ctx,plan,revision):
     steps=routing.search(ctx,**request,owner=plan)['steps']
     qualification(ctx,steps)
     commit_resources(ctx,plan,needed(steps))
-    return ctx.update('plan:'+plan,request=request,revision=revision+1,cursor=0,steps=steps,
-                      status='ready' if steps else 'completed',reason=None,stamp=clearance_stamp(ctx,session),
-                      dependencies=dependencies(ctx,steps))
+    fields=dict(request=request,revision=revision+1,cursor=0,steps=steps,
+                status='ready' if steps else 'completed',reason=None,stamp=clearance_stamp(ctx,session),
+                dependencies=dependencies(ctx,steps))
+    if p.get('parallel'):
+        fields['done']=[]
+    return ctx.update('plan:'+plan,**fields)
 
 
 def recover(ctx,fault,edge,location_version):
@@ -176,7 +242,9 @@ def recover(ctx,fault,edge,location_version):
     require(f['status']=='recovery_ready' and f['location'] and f['location_version']==location_version,'RECOVERY_EVIDENCE')
     require(ctx.time>=max(f['reinstated_time'],f['observations'][-1]['time']),'STALE_TIME')
     i=ctx.get('instruction:'+f['instruction']); plan=i['plan']; p=ctx.get('plan:'+plan)
-    require(i['status']=='sealed' and p['active']==f['instruction'],'RECOVERY_BLOCKED')
+    parallel=bool(p.get('parallel'))
+    open_instruction=f['instruction'] in p['active'] if parallel else p['active']==f['instruction']
+    require(i['status']=='sealed' and open_instruction,'RECOVERY_BLOCKED')
     config=ctx.get('config:garage')
     edge=next((r for r in config['recovery'] if r['id']==edge and r['original']==i['step']['id'] and
                r['src']==f['location']),None)
@@ -198,4 +266,5 @@ def recover(ctx,fault,edge,location_version):
     bay.authorize(ctx,p['request']['session'],s)
     commit_resources(ctx,plan,owned(ctx,plan)|routing.resources(s))
     ctx.update('fault:'+fault,status='recovering',owner=ctx.actor,recovery=ctx.id)
-    return record_instruction(ctx,plan,p,s,ctx.id,grade,fault,location_version)
+    return record_instruction(ctx,plan,p,s,ctx.id,grade,fault,location_version,
+                              segment=i['segment'] if parallel else None)

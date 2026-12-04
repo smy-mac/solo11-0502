@@ -46,7 +46,7 @@ python3 -B -m unittest
 | `position`, `unknown`, `last_trusted`, `coverage` | 实位或在途记录。未知板的实位为 `null`，车辆查询为 `unknown`，候选覆盖保留阻塞。车库外显示 `outside` |
 | `generation`, `components`, `qualification` | 机器代次、部件代次映射、机器资格版本。部件另有维修 `revision` |
 | `cycles`, `lifetime`, `threshold`, `history` | 部件按 `方向\|等级` 的当期循环、累计循环、限制阈值及复位档案 |
-| `plan`, `revision`, `segment`, `cursor`, `active` | 计划 ID、计划修订、从 1 起的段号、已完成普通段数、当前指令 |
+| `plan`, `revision`, `segment`, `cursor`, `active`, `done`, `parallel` | 计划 ID、计划修订、从 1 起的段号、已完成普通段数、当前指令（并行计划为在途指令列表）、并行计划已完成段号、是否并行发令 |
 | `instruction`, `receipt`, `evidence`, `seq` | 发令的命令 ID、独立业务回执 ID、依据命令 ID、提交序号 |
 | `fault`, `order`, `trial`, `round`, `location_version` | 故障、检修工单、独立试验、同轮定位证据组、定位版本 |
 
@@ -59,7 +59,7 @@ python3 -B -m unittest
 | `pallet configure` | `source, nodes, edges, (recovery)`。节点按 ID 提供 `limit, kind, level, (machine)`。边提供 `id, src, dst, machine, direction, limit, (carrier)`。恢复边另有 `original`，边内位置写作 `inside:<边ID>` |
 | `pallet register` | `source, revision, (vehicle), (board), (opening)`。`vehicle` 包含 `id,size`，`board` 包含 `id,position,size,capacity,(vehicle)` |
 | `pallet load` | `session, vehicle, board, receipt` |
-| `pallet route` / `reserve` | `kind, vehicle, target, session, config_version`。`reserve` 另需 `plan`，可附上 `route` 返回的 `steps` 复验 |
+| `pallet route` / `reserve` | `kind, vehicle, target, session, config_version`。`reserve` 另需 `plan`，可附上 `route` 返回的 `steps` 复验，可附 `parallel:true` 启用并行发令 |
 | `pallet issue` / `resume` / `cancel` | `issue` 用 `plan,revision,segment`，`resume` 用 `plan,revision`，`cancel` 用 `plan` |
 | `pallet arrive` | `instruction,segment,generation,components,board,src,dst,direction,receipt` |
 | `pallet recover` | `fault,edge,location_version` |
@@ -81,7 +81,7 @@ python3 -B -m unittest
 |---|---|
 | 门 | `locked ↔ closed ↔ open`。异常观测冲突可登记 `unknown`，独立当前门位复核后恢复可信。外门重开使旧退出、清场和未发授权失效 |
 | 会话 | `active → collected → closed`，存车会话从 `active` 直接结案。实交才解除车与板绑定 |
-| 计划 | `ready` 可按顺序发令，`frozen` 等待从实位续算，`completed` 已完成，`cancelled` 已停止未来发令。已发段的保护继续有效 |
+| 计划 | `ready` 可发令，`frozen` 等待从实位续算，`completed` 已完成，`cancelled` 已停止未来发令。已发段的保护继续有效。并行计划可签发任一实位、占位、机构资格与承诺均满足的未发段，各段按自身指令身份入账，不按回执个数顶替未完成段 |
 | 指令 | `issued → arrived`，或 `issued → sealed → recovered`。受控恢复使用新指令和新回执 |
 | 故障 | `pending → repair → trial_pending → recovery_ready → recovering → closed`。无在途中断的故障可在复役后直接结清 |
 | 保管 | `outside` 尚未上板，`stored` 由绑定托盘承担保管，`departed` 已实际交车。空板仍保留实位 |
@@ -101,5 +101,7 @@ python3 -B -m unittest
 `pallet.py` 管适配和保管，`routing.py` 按同时占位搜索，`bay.py` 管人员与门位，`machine.py` 管部件、试验及停机，`dispatch.py` 把承诺、指令和实到放进同一账务流程。`store.py` 保留命令和变更事实，使用 SQLite 唯一实占、唯一载车绑定、排他承诺及外键。审计按接受事实重建实体及占用索引，拒绝写入历史且没有实体变更。可在测试中在落位写入后、循环写入前注入存储失败，重新打开账文件核对事务回滚。
 
 取车交班先准备外门、记录退出及独立清场，关闭并锁好外门。前几段维持内门锁闭，跨 H 的段落前打开内门。托盘到 H 后关锁内门，核准交付，记录外门本次实开及独立实交。停机交班保存故障段的最后可信落位，未知区域继续占用。检修工单、定位证据和匹配方向及等级的试验齐备后才能签发受控恢复。重新开门交班冻结未发段，新清场后以 `resume` 从实位续算，已到 Q 的 B 保持在 Q。
+
+取车计划可在 `reserve` 时附 `parallel:true` 启用并行发令：签发即选定全部路线并登记承诺，同一轮清场内满足实位、占位与机构条件的未发段都可签发，不必等前段实到；后发的段可以先实到，游标按已完成段号集合推进。`lock:` 承诺实体记录归属计划、登记时刻与依据命令，机构在承诺存续期间不得交检修试车（`RESOURCE_COMMITTED`），承诺解除后才可由检修班使用；每段发令当下仍复验机械资格与占位，已发指令不因后续选择改写。故障只封存本机构的在途指令，同计划其余在途回执照常入账结清，封存指令的迟到回执拒绝且不撤销已成立实位；受控恢复从账上已成立的实位续算。未附 `parallel` 的计划与旧账仍按原顺序发令。
 
 后续边界包括多交接间取车排队、跨搬运单元接驳、多改造时窗库位切换、按历次载荷谱折算疲劳、临时替代托盘与转板、长期滞留车辆保管移交、离线班组终端证据汇合、按取车期限优化重排。
