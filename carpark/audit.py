@@ -2,9 +2,11 @@
 import json
 
 GROUPS={
-    'pallet':{'node','config','pallet','vehicle','plan','instruction','lock','load'},
+    'pallet':{'node','config','pallet','vehicle','plan','instruction','lock','load','batch',
+              'grade-evidence'},
     'bay':{'bay','session'},
-    'machine':{'machine','component','fault','interruption','order','trial','cycle','test'},
+    'machine':{'machine','component','fault','interruption','order','trial','cycle','test',
+               'grade-evidence'},
 }
 
 

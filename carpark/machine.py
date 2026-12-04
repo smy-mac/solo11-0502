@@ -1,11 +1,14 @@
 """Configuration, component cycles, fault evidence and scoped reinstatement."""
-from .store import require
+from .store import require, Refusal
 
-ACTIONS = {'register','start-test','complete-test','fault','work-order','repair','trial','reinstate','locate'}
+ACTIONS = {'register','start-test','complete-test','fault','work-order','repair','trial','reinstate',
+           'locate','grade-evidence'}
 
 
-def register(ctx,machine,model,components,directions,grades):
+def register(ctx,machine,model,components,directions,grades,weighing=False,manual_grade=False):
     require(model and components and directions and grades,'INVALID_MACHINE')
+    require(type(weighing) is bool and type(manual_grade) is bool,'INVALID_MACHINE')
+    require(not manual_grade or weighing,'INVALID_MACHINE')
     require(len(set(components))==len(components) and len(set(directions))==len(directions),'INVALID_MACHINE')
     covered=set()
     for g in grades:
@@ -13,7 +16,8 @@ def register(ctx,machine,model,components,directions,grades):
                 'INVALID_GRADE')
         covered.add(g['id'])
     ctx.create('machine:'+machine,model=model,components=sorted(components),directions=sorted(directions),
-               grades=grades,generation=1,active=None,stopped=ctx.id,qualification=1)
+               grades=grades,generation=1,active=None,stopped=ctx.id,qualification=1,
+               weighing=weighing,manual_grade=manual_grade)
     for part,limit in components.items():
         require(type(limit) is int and limit>0,'INVALID_THRESHOLD')
         ctx.create('component:'+machine+'/'+part, generation=1,revision=0,threshold=limit,cycles={},lifetime={},history=[])
@@ -36,11 +40,33 @@ def scope(ctx, machine, direction, grade):
     return direction+'|'+grade
 
 
+def grade_for_mass(m, mass, loaded):
+    """Original minimum-sufficiency rule: smallest limit by (max_mass, id)."""
+    eligible=[g for g in m['grades'] if g['loaded']==bool(loaded) and mass<=g['max_mass']]
+    require(bool(eligible),'MACHINE_LOAD_LIMIT',{'mass':mass,'machine':m.get('model')})
+    return min(eligible,key=lambda g:(g['max_mass'],g['id']))['id']
+
+
 def classify(ctx,step):
     m=ctx.get('machine:'+step['machine'])
-    eligible=[g for g in m['grades'] if g['loaded']==bool(step['vehicle']) and step['combined'][3]<=g['max_mass']]
-    require(bool(eligible),'MACHINE_LOAD_LIMIT')
-    return min(eligible,key=lambda g:(g['max_mass'],g['id']))['id']
+    return grade_for_mass(m,step['combined'][3],bool(step['vehicle']))
+
+
+def qualify_status(ctx,machine,direction,grade,recovery=None):
+    """Non-raising qualification probe used by readiness projections."""
+    try:
+        qualify(ctx,machine,direction,grade,recovery)
+        return {'qualified':True}
+    except Refusal as exc:
+        return {'qualified':False,'reason':exc.reason,'detail':exc.detail}
+
+
+def grade_evidence(ctx,observation,machine,board,batch,plan,segment,direction,grade,
+                   generation,components,source,evidence=None,revision=None):
+    from . import weighing
+    return weighing.register_evidence(
+        ctx,observation or evidence,machine,board,batch,plan,segment,direction,grade,
+        generation,components,source,revision=revision)
 
 
 def faults(ctx,machine):

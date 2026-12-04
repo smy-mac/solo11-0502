@@ -1,7 +1,7 @@
 """Vehicle custody and fixed-orientation geometry."""
 from .store import require
 
-ACTIONS = {'configure','register','load','route'}
+ACTIONS = {'configure','register','load','route','weigh','grade-evidence'}
 
 
 def dimensions(values):
@@ -98,3 +98,19 @@ def load(ctx, session, vehicle, board, receipt):
 def route(ctx, kind, vehicle, target, session, config_version):
     from .routing import search
     return search(ctx, kind, vehicle, target, session, config_version)
+
+
+def weigh(ctx, batch, items, corrections, source=None):
+    """Register a named weighing slip: per-vehicle net readings and the
+    batch's remaining integer zero-correction candidates."""
+    from . import weighing
+    return weighing.register_slip(ctx, batch, items, corrections, source)
+
+
+def grade_evidence(ctx, observation, machine, board, batch, plan, segment, direction, grade,
+                   generation, components, source, evidence=None, revision=None):
+    """Register independent stopped-state automatic grade evidence."""
+    from . import weighing
+    return weighing.register_evidence(
+        ctx, observation or evidence, machine, board, batch, plan, segment, direction, grade,
+        generation, components, source, revision=revision)

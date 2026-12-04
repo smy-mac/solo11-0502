@@ -1,8 +1,8 @@
 """Atomic commitments, simulated instructions and recovery."""
-from . import bay, machine, pallet, routing
+from . import bay, machine, pallet, routing, weighing
 from .store import require
 
-ACTIONS={'reserve','issue','arrive','cancel','recover','resume'}
+ACTIONS={'reserve','issue','arrive','cancel','recover','resume','readiness'}
 
 
 def owned(ctx,plan):
@@ -33,7 +33,12 @@ def dependencies(ctx,steps):
 
 def qualification(ctx,steps):
     for s in steps:
-        machine.qualify(ctx,s['machine'],s['direction'],machine.classify(ctx,s))
+        info=weighing.gate(ctx,s)
+        # A segment still waiting for stop grade evidence keeps its resources
+        # at reservation time; mechanical qualification is re-checked at issue.
+        if info['weighing_enabled'] and not info['fixed'] and info['state']=='uncertain':
+            continue
+        machine.qualify(ctx,s['machine'],s['direction'],info['default_grade'])
 
 
 def clearance_stamp(ctx,session):
@@ -52,7 +57,8 @@ def reserve(ctx,plan,kind,vehicle,target,session,config_version,steps=None):
                  status='ready' if proposed else 'completed',stamp=stamp,
                  dependencies=dependencies(ctx,proposed),reason=None)
     commit_resources(ctx,plan,needed(proposed))
-    return p
+    gates=[weighing.gate(ctx,s,plan,i+1) for i,s in enumerate(proposed)]
+    return dict(p,gates=gates)
 
 
 def exact_position(ctx,step):
@@ -65,16 +71,23 @@ def exact_position(ctx,step):
             'POSITION_BLOCKED',sorted(coverage))
 
 
-def record_instruction(ctx,plan,p,step,instruction,grade,fault=None,location_version=None):
+def record_instruction(ctx,plan,p,step,instruction,grade,fault=None,location_version=None,grade_meta=None):
     m=step['machine']; board=step['board']
     coverage={step['src'],step['dst']}
     if step.get('carrier'):
         coverage.add(step['carrier'])
     if fault:
         coverage.update(ctx.get('pallet:'+board)['unknown']['coverage'])
+    weight_fields={}
+    if grade_meta:
+        gate_info=grade_meta.get('gate') or {}
+        weight_fields=dict(grade_source=grade_meta.get('grade_source'),
+                           weight_batch=gate_info.get('batch'),
+                           weight_candidates=gate_info.get('candidates'))
     record=ctx.create('instruction:'+instruction,**ctx.evidence(plan=plan,revision=p['revision'],
                       segment=p['cursor']+1,step=step,grade=grade,status='issued',fault=fault,
-                      location_version=location_version,**machine.generations(ctx,m)))
+                      location_version=location_version,**weight_fields,
+                      **machine.generations(ctx,m)))
     ctx.update('pallet:'+board,position=None,unknown=dict(instruction=instruction,coverage=sorted(coverage),
                last_trusted=(ctx.get('pallet:'+board)['unknown'] or {}).get('last_trusted',step['src'])))
     ctx.update('machine:'+m,active='instruction:'+instruction,stopped=None)
@@ -82,7 +95,7 @@ def record_instruction(ctx,plan,p,step,instruction,grade,fault=None,location_ver
     return dict(record,instruction=instruction)
 
 
-def issue(ctx,plan,revision,segment):
+def issue(ctx,plan,revision,segment,grade=None):
     p=ctx.get('plan:'+plan)
     require(p['status']=='ready' and not p['active'],'PLAN_NOT_READY',p['reason'])
     require((revision,segment)==(p['revision'],p['cursor']+1),'SEGMENT_ORDER')
@@ -95,10 +108,25 @@ def issue(ctx,plan,revision,segment):
     bay.authorize(ctx,p['request']['session'],s)
     for key,v in p['dependencies'].items():
         require(ctx.get(key)['version']==v,'STALE_AUTHORIZATION',key)
-    grade=machine.classify(ctx,s)
-    machine.qualify(ctx,s['machine'],s['direction'],grade)
+    chosen,grade_meta=weighing.resolve_issue(ctx,s,plan,segment,grade)
+    machine.qualify(ctx,s['machine'],s['direction'],chosen)
     ctx.update('plan:'+plan,stamp=stamp)
-    return record_instruction(ctx,plan,p,s,ctx.id,grade)
+    return record_instruction(ctx,plan,p,s,ctx.id,chosen,grade_meta=grade_meta)
+
+
+def readiness(ctx,plan):
+    """Project which pending segment can be issued and which observation it awaits."""
+    p=ctx.get('plan:'+plan)
+    rows=[]
+    for i,s in enumerate(p['steps']):
+        segment=i+1
+        info=weighing.gate(ctx,s,plan,segment)
+        rows.append({'segment':segment,'status':'done' if segment<=p['cursor'] else 'pending',
+                      'board':s['board'],'vehicle':s.get('vehicle'),'machine':s['machine'],
+                      'direction':s['direction'],'src':s['src'],'dst':s['dst'],'gate':info})
+    return {'plan':plan,'revision':p['revision'],'plan_status':p['status'],'cursor':p['cursor'],
+            'segment_count':len(p['steps']),
+            'next_segment':p['cursor']+1 if p['cursor']<len(p['steps']) else None,'segments':rows}
 
 
 def arrive(ctx,instruction,segment,generation,components,board,src,dst,direction,receipt):
@@ -166,9 +194,10 @@ def resume(ctx,plan,revision):
     steps=routing.search(ctx,**request,owner=plan)['steps']
     qualification(ctx,steps)
     commit_resources(ctx,plan,needed(steps))
-    return ctx.update('plan:'+plan,request=request,revision=revision+1,cursor=0,steps=steps,
+    updated=ctx.update('plan:'+plan,request=request,revision=revision+1,cursor=0,steps=steps,
                       status='ready' if steps else 'completed',reason=None,stamp=clearance_stamp(ctx,session),
                       dependencies=dependencies(ctx,steps))
+    return dict(updated,gates=[weighing.gate(ctx,s,plan,i+1) for i,s in enumerate(steps)])
 
 
 def recover(ctx,fault,edge,location_version):
